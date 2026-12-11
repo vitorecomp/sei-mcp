@@ -45,7 +45,7 @@ FAILED_TESTS=0
 while [[ "$#" -gt 0 ]]; do
   case $1 in
     --url|-u)
-      BASE_URL="${2%/}"
+      BASE_URL="${2%/}" # Strip trailing slash
       shift 2
       ;;
     --token|-t)
@@ -114,6 +114,7 @@ assert_test() {
   echo -ne "  [Test $TOTAL_TESTS] $test_name ... "
 
   local status_matched=false
+  # Allow expected_status to be a pipe-separated list of acceptable codes, e.g. "200|202"
   IFS='|' read -ra ALLOWED_CODES <<< "$expected_status"
   for code in "${ALLOWED_CODES[@]}"; do
     if [ "$actual_status" -eq "$code" ]; then
@@ -169,16 +170,19 @@ echo -e "${BOLD}======================================================${NC}\n"
 # ------------------------------------------------------------------------------
 echo -e "${BOLD}📡 1. Testing Health & Discovery Endpoints${NC}"
 
+# Test: Health Check
 HEALTH_RESP=$(curl -s -w "\n%{http_code}" "$BASE_URL/health")
 HEALTH_CODE=$(echo "$HEALTH_RESP" | tail -n1)
 HEALTH_BODY=$(echo "$HEALTH_RESP" | sed '$d')
 assert_test "GET /health (Liveness Probe)" "200" "$HEALTH_CODE" "$HEALTH_BODY" '.status == "healthy"'
 
+# Test: OAuth Protected Resource
 PR_RESP=$(curl -s -w "\n%{http_code}" "$BASE_URL/.well-known/oauth-protected-resource")
 PR_CODE=$(echo "$PR_RESP" | tail -n1)
 PR_BODY=$(echo "$PR_RESP" | sed '$d')
 assert_test "GET /.well-known/oauth-protected-resource" "200" "$PR_CODE" "$PR_BODY" '.authorization_servers | length > 0'
 
+# Test: OAuth Authorization Server
 AS_RESP=$(curl -s -w "\n%{http_code}" "$BASE_URL/.well-known/oauth-authorization-server")
 AS_CODE=$(echo "$AS_RESP" | tail -n1)
 AS_BODY=$(echo "$AS_RESP" | sed '$d')
@@ -189,11 +193,13 @@ assert_test "GET /.well-known/oauth-authorization-server" "200" "$AS_CODE" "$AS_
 # ------------------------------------------------------------------------------
 echo -e "\n${BOLD}🌐 2. Testing StreamableHTTP Transport (/mcp)${NC}"
 
+# Test: Method Not Allowed on GET /mcp
 GET_MCP_RESP=$(curl -s -w "\n%{http_code}" "$BASE_URL/mcp")
 GET_MCP_CODE=$(echo "$GET_MCP_RESP" | tail -n1)
 GET_MCP_BODY=$(echo "$GET_MCP_RESP" | sed '$d')
 assert_test "GET /mcp (Should reject with HTTP 405)" "405" "$GET_MCP_CODE" "$GET_MCP_BODY" '.error.code != null'
 
+# Test: Missing Accept Header validation (Should reject with HTTP 406)
 NO_ACCEPT_RESP=$(curl -s -w "\n%{http_code}" -X POST "$BASE_URL/mcp" \
   -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":1,"method":"ping"}')
@@ -201,6 +207,7 @@ NO_ACCEPT_CODE=$(echo "$NO_ACCEPT_RESP" | tail -n1)
 NO_ACCEPT_BODY=$(echo "$NO_ACCEPT_RESP" | sed '$d')
 assert_test "POST /mcp without Accept text/event-stream (HTTP 406)" "406" "$NO_ACCEPT_CODE" "$NO_ACCEPT_BODY"
 
+# Test: MCP initialize handshake
 INIT_PAYLOAD='{
   "jsonrpc": "2.0",
   "id": 1,
@@ -222,6 +229,7 @@ INIT_CODE=$(echo "$INIT_RESP" | tail -n1)
 INIT_BODY=$(echo "$INIT_RESP" | sed '$d')
 assert_test "POST /mcp -> initialize handshake" "200" "$INIT_CODE" "$INIT_BODY" '.result.serverInfo.name != null'
 
+# Test: MCP notifications/initialized
 INITIALIZED_NOTIF='{
   "jsonrpc": "2.0",
   "method": "notifications/initialized"
@@ -234,6 +242,7 @@ NOTIF_CODE=$(echo "$NOTIF_RESP" | tail -n1)
 NOTIF_BODY=$(echo "$NOTIF_RESP" | sed '$d')
 assert_test "POST /mcp -> notifications/initialized" "200|202" "$NOTIF_CODE" "$NOTIF_BODY"
 
+# Test: MCP ping
 PING_PAYLOAD='{
   "jsonrpc": "2.0",
   "id": 2,
@@ -247,6 +256,7 @@ PING_CODE=$(echo "$PING_RESP" | tail -n1)
 PING_BODY=$(echo "$PING_RESP" | sed '$d')
 assert_test "POST /mcp -> ping" "200" "$PING_CODE" "$PING_BODY" '.result != null'
 
+# Test: MCP tools/list
 TOOLS_LIST_PAYLOAD='{
   "jsonrpc": "2.0",
   "id": 3,
@@ -265,11 +275,13 @@ LIST_JSON=$(extract_json "$LIST_BODY")
 TOOL_COUNT=$(echo "$LIST_JSON" | jq '.result.tools | length' 2>/dev/null || echo "0")
 echo -e "    ${CYAN}ℹ Discovered ${TOOL_COUNT} MCP tools registered${NC}"
 
+# Test: MCP tools/call for get_system_info
 AUTH_HEADER=()
 EXPECTED_CALL_STATUS="200"
 if [ -n "$TOKEN" ]; then
   AUTH_HEADER=(-H "Authorization: Bearer $TOKEN")
 else
+  # If unauthenticated, test will accept 200 (dev mode) or 401 (production OAuth gate)
   EXPECTED_CALL_STATUS="200|401"
 fi
 
@@ -296,11 +308,13 @@ assert_test "POST /mcp -> tools/call (get_system_info)" "$EXPECTED_CALL_STATUS" 
 # ------------------------------------------------------------------------------
 echo -e "\n${BOLD}📡 3. Testing SSE Transport (/sse & /messages)${NC}"
 
+# Open a live SSE connection in background and capture session ID
 FIFO=$(mktemp -u)
 mkfifo "$FIFO"
 curl -s -N -H "Accept: text/event-stream" "$BASE_URL/sse" > "$FIFO" &
 SSE_PID=$!
 
+# Read initial SSE events (timeout safety with read -t)
 SESSION_ID=""
 if read -t 3 -r LINE1 < "$FIFO" && read -t 3 -r LINE2 < "$FIFO"; then
   SESSION_ID=$(echo "$LINE1 $LINE2" | grep -o 'sessionId=[^ "]*' | head -n1 | cut -d'=' -f2 | tr -d '\r\n')
@@ -310,6 +324,7 @@ if [ -n "$SESSION_ID" ]; then
   assert_test "GET /sse (Session Initialization)" "200" "200" "$LINE1 $LINE2"
   echo -e "    ${CYAN}ℹ Active SSE Session ID: ${SESSION_ID}${NC}"
 
+  # Test: POST /messages with session ID while SSE connection is active
   SSE_POST_PAYLOAD='{
     "jsonrpc": "2.0",
     "id": 10,
@@ -321,7 +336,7 @@ if [ -n "$SESSION_ID" ]; then
     -d "$SSE_POST_PAYLOAD")
   MSG_CODE=$(echo "$MSG_RESP" | tail -n1)
   MSG_BODY=$(echo "$MSG_RESP" | sed '$d')
-
+  
   assert_test "POST /messages?sessionId=$SESSION_ID" "200|202" "$MSG_CODE" "$MSG_BODY"
 else
   TOTAL_TESTS=$((TOTAL_TESTS + 1))
@@ -329,10 +344,12 @@ else
   FAILED_TESTS=$((FAILED_TESTS + 1))
 fi
 
+# Cleanup SSE process & FIFO
 kill "$SSE_PID" 2>/dev/null || true
 wait "$SSE_PID" 2>/dev/null || true
 rm -f "$FIFO"
 
+# Test: Invalid / Missing sessionId on POST /messages
 BAD_MSG_RESP=$(curl -s -w "\n%{http_code}" -X POST "$BASE_URL/messages" \
   -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":11,"method":"ping"}')

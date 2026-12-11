@@ -235,6 +235,130 @@ python3 -m unittest discover -s tests -v
 ./scripts/test-mcp-curl.sh --url http://localhost:3000
 ```
 
+### 5. Automated Testing Suite (`curl`)
+
+An end-to-end testing script [`scripts/test-mcp-curl.sh`](file:///usr/local/google/home/vieiravitor/workspace/opensource/sei-mcp/scripts/test-mcp-curl.sh) is provided to validate health, OAuth discovery, StreamableHTTP, and SSE transports:
+
+```bash
+# Run tests against local server (default: http://localhost:3000)
+./scripts/test-mcp-curl.sh
+
+# Run tests with verbose output
+./scripts/test-mcp-curl.sh --verbose
+
+# Run tests against a deployed remote instance with Google OAuth token
+./scripts/test-mcp-curl.sh --url https://mcp-demo-sei.aidemo.space --gcloud-auth
+```
+
+---
+
+### 3. Manual Testing with `curl`
+
+#### 📡 Health & OAuth Discovery Endpoints
+
+```bash
+# Health Check (Liveness Probe)
+curl -s http://localhost:3000/health | jq .
+
+# OAuth Protected Resource Metadata
+curl -s http://localhost:3000/.well-known/oauth-protected-resource | jq .
+
+# OAuth Authorization Server Metadata
+curl -s http://localhost:3000/.well-known/oauth-authorization-server | jq .
+```
+
+#### 🌐 StreamableHTTP Transport (`POST /mcp`)
+
+> [!NOTE]
+> The MCP StreamableHTTP specification requires `-H "Accept: application/json, text/event-stream"` and `-H "Content-Type: application/json"`.
+
+```bash
+# 1. MCP Protocol Initialize Handshake
+curl -s -X POST http://localhost:3000/mcp \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "initialize",
+    "params": {
+      "protocolVersion": "2024-11-05",
+      "capabilities": {},
+      "clientInfo": { "name": "curl-client", "version": "1.0.0" }
+    }
+  }' | jq .
+
+# 2. Initialized Notification
+curl -s -X POST http://localhost:3000/mcp \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{
+    "jsonrpc": "2.0",
+    "method": "notifications/initialized"
+  }'
+
+# 3. List Available MCP Tools
+curl -s -X POST http://localhost:3000/mcp \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 2,
+    "method": "tools/list",
+    "params": {}
+  }' | jq '.result.tools[] | {name: .name, description: .description}'
+
+# 4. Call a Tool (e.g. get_system_info)
+curl -s -X POST http://localhost:3000/mcp \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 3,
+    "method": "tools/call",
+    "params": {
+      "name": "get_system_info",
+      "arguments": {}
+    }
+  }' | jq .
+
+# 5. Call a Tool with Google OAuth Bearer Token (Production Mode)
+curl -s -X POST http://localhost:3000/mcp \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -H "Authorization: Bearer $(gcloud auth print-access-token)" \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 4,
+    "method": "tools/call",
+    "params": {
+      "name": "sei_listar_unidades",
+      "arguments": { "start": 0, "limit": 5 }
+    }
+  }' | jq .
+```
+
+#### 📡 Server-Sent Events Transport (`GET /sse` & `POST /messages`)
+
+```bash
+# Step 1: In Terminal 1, open the persistent SSE event stream:
+curl -N -s -H "Accept: text/event-stream" http://localhost:3000/sse
+
+# Output received from server:
+# event: endpoint
+# data: /messages?sessionId=b9d7a26f-44e2-4df4-a82f-8700ef5889a7
+
+# Step 2: In Terminal 2, dispatch JSON-RPC requests using the sessionId from Step 1:
+curl -s -X POST "http://localhost:3000/messages?sessionId=b9d7a26f-44e2-4df4-a82f-8700ef5889a7" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "ping"
+  }'
+# The response will be delivered asynchronously across the SSE stream in Terminal 1!
+```
+
 ---
 
 ## ☁️ Deploying to Google Cloud Run with Terraform
